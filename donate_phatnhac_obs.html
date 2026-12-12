@@ -1,0 +1,299 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>OBS Phát Nhạc - Giang Hehe</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    <link href="https://fonts.googleapis.com/css2?family=Comfortaa:wght@700&display=swap" rel="stylesheet">
+    <link href="https://fonts.cdnfonts.com/css/dejavu-sans" rel="stylesheet">
+    <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+
+    <style>
+        body {
+            background-color: transparent;
+            overflow: hidden;
+            font-family: 'Comfortaa', cursive;
+            font-weight: 700;
+        }
+        .font-dejavu {
+            font-family: 'DejaVu Sans', sans-serif;
+            font-weight: bold;
+            font-style: italic;
+        }
+        #musicWidget {
+            opacity: 0;
+            transform: translateY(30px) scale(0.95);
+            transition: all 0.5s cubic-bezier(0.175, 0.885, 0.32, 1.275);
+            pointer-events: none;
+        }
+        #musicWidget.active {
+            opacity: 1;
+            transform: translateY(0) scale(1);
+        }
+    </style>
+</head>
+<body class="h-screen w-screen flex items-end justify-start p-8 relative">
+
+    <!-- Âm thanh thông báo & Giọng AI nữ tiếng Việt -->
+    <audio id="ding-sound" src="https://www.myinstants.com/media/sounds/tada.mp3" preload="auto"></audio>
+    <audio id="tts-audio" referrerpolicy="no-referrer"></audio>
+
+    <!-- KHUNG TRÌNH PHÁT NHẠC TRÊN OBS (Mặc định ẩn, tự hiện khi có bài) -->
+    <div id="musicWidget" class="w-[460px] bg-white/95 rounded-[28px] shadow-[0_10px_40px_rgba(108,67,192,0.45)] border-4 border-[#764bd6] overflow-hidden">
+        
+        <!-- Thanh tiêu đề: Avatar + Tên người donate + Bộ đếm 2 phút -->
+        <div class="bg-[#764bd6] text-white px-4 py-3 flex items-center justify-between gap-2">
+            <div class="flex items-center gap-2.5 min-w-0">
+                <div class="w-9 h-9 rounded-full bg-white overflow-hidden border-2 border-yellow-300 flex-shrink-0">
+                    <img id="obsDonorAvatar" src="https://jmipwcfmnoygqtaadecv.supabase.co/storage/v1/object/public/images/hs1.png" alt="avatar" class="w-full h-full object-cover object-top scale-125">
+                </div>
+                <span id="obsDonorInfo" class="text-sm truncate">Chuột Dân • 10.000đ</span>
+            </div>
+
+            <div class="flex items-center gap-1.5 flex-shrink-0">
+                <span id="timeLeftBadge" class="bg-yellow-300 text-[#6c43c0] text-xs px-2.5 py-0.5 rounded-full">
+                    02:00
+                </span>
+                <span id="queueBadge" class="hidden bg-white text-[#764bd6] text-xs px-2.5 py-0.5 rounded-full">
+                    +0 chờ
+                </span>
+            </div>
+        </div>
+
+        <!-- Khung video YouTube -->
+        <div class="w-full aspect-video bg-black relative">
+            <div id="yt-player"></div>
+        </div>
+
+        <!-- Tên bài hát & Lời nhắn -->
+        <div class="p-4 text-[#6c43c0]">
+            <p id="obsSongTitle" class="font-dejavu text-base truncate mb-1">Đang tải bài hát...</p>
+            <p id="obsMessage" class="text-xs text-[#8c67d6] italic line-clamp-2"></p>
+        </div>
+    </div>
+
+    <script src="https://www.youtube.com/iframe_api"></script>
+    <script>
+        const SUPABASE_URL = 'https://jmipwcfmnoygqtaadecv.supabase.co';
+        const SUPABASE_KEY = 'sb_publishable_ii-OIerOFW00_e7janGKAg_XKhMsDWn';
+        const supabaseClient = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+
+        const DEFAULT_AVATAR = 'https://jmipwcfmnoygqtaadecv.supabase.co/storage/v1/object/public/images/hs1.png';
+        const MAX_PLAY_SECONDS = 120; // Giới hạn chỉ phát 2 phút đầu tiên (120 giây)
+
+        let player = null;
+        let isPlayerReady = false;
+        let isPlayingNow = false;
+        let isSongStarted = false;
+        let musicQueue = [];
+        let playCheckInterval = null;
+        let fallbackStopTimeout = null;
+
+        // Khởi tạo YouTube IFrame Player
+        function onYouTubeIframeAPIReady() {
+            player = new YT.Player('yt-player', {
+                height: '100%',
+                width: '100%',
+                playerVars: {
+                    autoplay: 1,
+                    controls: 0,
+                    rel: 0,
+                    modestbranding: 1,
+                    playsinline: 1
+                },
+                events: {
+                    onReady: () => {
+                        isPlayerReady = true;
+                        processMusicQueue();
+                    },
+                    onStateChange: (event) => {
+                        // Bắt đầu tính giới hạn 2 phút khi video thực sự phát
+                        if (event.data === YT.PlayerState.PLAYING && isSongStarted) {
+                            startTwoMinuteLimit();
+                        }
+                        // Nếu bài hát ngắn hơn 2 phút và kết thúc sớm -> chuyển bài tiếp theo luôn
+                        if (event.data === YT.PlayerState.ENDED && isSongStarted) {
+                            finishCurrentSong();
+                        }
+                    },
+                    onError: () => {
+                        // Video bị chặn nhúng hoặc lỗi -> bỏ qua để tránh kẹt hàng đợi
+                        if (isSongStarted) {
+                            finishCurrentSong();
+                        }
+                    }
+                }
+            });
+        }
+
+        function clearPlaybackTimers() {
+            if (playCheckInterval) {
+                clearInterval(playCheckInterval);
+                playCheckInterval = null;
+            }
+            if (fallbackStopTimeout) {
+                clearTimeout(fallbackStopTimeout);
+                fallbackStopTimeout = null;
+            }
+        }
+
+        function formatSeconds(sec) {
+            const safeSec = Math.max(0, Math.ceil(sec));
+            const mins = String(Math.floor(safeSec / 60)).padStart(2, '0');
+            const secs = String(safeSec % 60).padStart(2, '0');
+            return `${mins}:${secs}`;
+        }
+
+        // Giám sát chặt mốc 2 phút đầu (120 giây)
+        function startTwoMinuteLimit() {
+            if (playCheckInterval) return;
+
+            playCheckInterval = setInterval(() => {
+                if (player && typeof player.getCurrentTime === 'function') {
+                    const currentSec = player.getCurrentTime();
+                    const remaining = MAX_PLAY_SECONDS - currentSec;
+                    document.getElementById('timeLeftBadge').innerText = formatSeconds(remaining);
+
+                    if (currentSec >= MAX_PLAY_SECONDS) {
+                        finishCurrentSong();
+                    }
+                }
+            }, 250);
+
+            // Bộ đếm dự phòng tối đa 122 giây
+            fallbackStopTimeout = setTimeout(() => {
+                finishCurrentSong();
+            }, (MAX_PLAY_SECONDS + 2) * 1000);
+        }
+
+        function updateQueueBadge() {
+            const badge = document.getElementById('queueBadge');
+            if (musicQueue.length > 0) {
+                badge.innerText = `+${musicQueue.length} chờ`;
+                badge.classList.remove('hidden');
+            } else {
+                badge.classList.add('hidden');
+            }
+        }
+
+        // Cắt văn bản dài <= 180 ký tự để giọng AI nữ đọc mượt không ngắt giữa chừng
+        function splitTextForTTS(text, maxLength = 180) {
+            const chunks = [];
+            let remaining = text.trim();
+            while (remaining.length > 0) {
+                if (remaining.length <= maxLength) {
+                    chunks.push(remaining);
+                    break;
+                }
+                let cutIndex = remaining.lastIndexOf(' ', maxLength);
+                if (cutIndex === -1) cutIndex = maxLength;
+                chunks.push(remaining.slice(0, cutIndex).trim());
+                remaining = remaining.slice(cutIndex).trim();
+            }
+            return chunks;
+        }
+
+        // Đọc thông báo bằng giọng AI nữ tiếng Việt
+        function speakVietnameseAI(text, onComplete) {
+            const audio = document.getElementById('tts-audio');
+            const chunks = splitTextForTTS(text);
+            let index = 0;
+
+            function playNextChunk() {
+                if (index >= chunks.length) {
+                    if (onComplete) onComplete();
+                    return;
+                }
+                const chunk = chunks[index++];
+                audio.src = `https://translate.googleapis.com/translate_tts?client=gtx&ie=UTF-8&tl=vi&q=${encodeURIComponent(chunk)}`;
+                audio.playbackRate = 1.0;
+                audio.onended = playNextChunk;
+                audio.onerror = playNextChunk;
+                audio.play().catch(() => {
+                    if (onComplete) onComplete();
+                });
+            }
+            playNextChunk();
+        }
+
+        function startYouTubePlayback(song) {
+            if (player && song.youtube_id) {
+                isSongStarted = true;
+                player.loadVideoById({
+                    videoId: song.youtube_id,
+                    startSeconds: 0
+                });
+                player.setVolume(85);
+                player.playVideo();
+            } else {
+                finishCurrentSong();
+            }
+        }
+
+        // Xử lý hàng đợi phát nhạc
+        function processMusicQueue() {
+            updateQueueBadge();
+            if (!isPlayerReady || isPlayingNow || musicQueue.length === 0) return;
+
+            isPlayingNow = true;
+            isSongStarted = false;
+            clearPlaybackTimers();
+
+            const song = musicQueue.shift();
+            updateQueueBadge();
+
+            // Hiển thị thông tin & avatar người đặt lên khung OBS
+            const avatarEl = document.getElementById('obsDonorAvatar');
+            avatarEl.src = song.avatar_url || DEFAULT_AVATAR;
+            avatarEl.onerror = () => { avatarEl.src = DEFAULT_AVATAR; };
+
+            document.getElementById('obsDonorInfo').innerText = `${song.user_name} • ${Number(song.amount).toLocaleString('vi-VN')}đ`;
+            document.getElementById('obsSongTitle').innerText = song.song_title || "Bài hát yêu cầu";
+            document.getElementById('obsMessage').innerText = song.message ? `"${song.message}"` : "";
+            document.getElementById('timeLeftBadge').innerText = "02:00";
+
+            document.getElementById('musicWidget').classList.add('active');
+
+            // Phát tiếng Ting thông báo
+            const ding = document.getElementById('ding-sound');
+            ding.currentTime = 0;
+            ding.play().catch(() => {});
+
+            // Ghép câu đọc AI
+            const speakText = `${song.user_name} vừa donate ${song.amount} đồng để phát nhạc. ${song.message ? 'Lời nhắn: ' + song.message : ''}`;
+
+            setTimeout(() => {
+                speakVietnameseAI(speakText, () => {
+                    startYouTubePlayback(song);
+                });
+            }, 1200);
+        }
+
+        function finishCurrentSong() {
+            clearPlaybackTimers();
+            isPlayingNow = false;
+            isSongStarted = false;
+
+            if (musicQueue.length > 0) {
+                processMusicQueue();
+            } else {
+                if (player && typeof player.stopVideo === 'function') {
+                    player.stopVideo();
+                }
+                document.getElementById('musicWidget').classList.remove('active');
+            }
+        }
+
+        // Lắng nghe bài hát mới chui vào bảng music_queue trên Supabase Realtime
+        supabaseClient
+            .channel('realtime_music_obs')
+            .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'music_queue' }, payload => {
+                musicQueue.push(payload.new);
+                processMusicQueue();
+            })
+            .subscribe();
+    </script>
+</body>
+</html>
